@@ -1,0 +1,1 @@
+# BlazorApp.Logger
