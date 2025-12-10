@@ -1,0 +1,32 @@
+﻿@page "/logger"
+@using BlazorApp.Logger.Client.Services
+
+<PageTitle>Logger</PageTitle>
+
+<RadzenButton Click=@CreateClientLog>Test ClientLog</RadzenButton>
+
+@code {
+    [Inject] public ClientLogService ClientLog { get; set; } = default!;
+    private async Task CreateClientLog()
+    {
+        if (ClientLog != default)
+        {
+            await ClientLog.InfoAsync($"Client taraftan test log - {DateTime.Now.ToShortTimeString()}", new { Foo = DateTime.Now.ToOADate() });
+        }
+    }
+
+    /* @inject LogService Log
+    private async Task CreateServerLog()
+    {
+        await Log.InfoAsync("Orders", "Order page loaded");
+
+        try
+        {
+            throw new Exception("boom!");
+        }
+        catch (Exception ex)
+        {
+            await Log.ErrorAsync("Orders", "Something exploded", ex, new { Foo = 42 });
+        }
+    }*/
+}

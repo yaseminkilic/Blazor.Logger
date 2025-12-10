@@ -1,0 +1,308 @@
+﻿@page "/logs"
+
+@using BlazorApp.Logger.Client.Entities
+@using Microsoft.AspNetCore.SignalR.Client
+
+@inject IHttpClientFactory factory
+@inject NavigationManager Nav
+
+<PageTitle>Logs</PageTitle>
+
+@if (!isReady)
+{
+    <p>Loading logs…</p>
+}
+else
+{
+    <RadzenStack Orientation="Orientation.Vertical" Style="height:100%; gap:8px;">
+        <RadzenStack Orientation="Orientation.Horizontal" Style="gap:8px; align-items:flex-end;">
+            <RadzenDropDown @bind-Value="filterLevel"
+                            Data="@levelOptions"
+                            Placeholder="Level"
+                            Style="width:140px" />
+            <RadzenTextBox @bind-Value="filterModule" Placeholder="Module" Style="width:140px" />
+            <RadzenTextBox @bind-Value="filterSearch" Placeholder="Search text" Style="width:240px" />
+            <RadzenButton Text="Apply" Click="@ApplyFilter" />
+            <RadzenButton Text="Clear" ButtonStyle="ButtonStyle.Light" Click="@ClearFilters" />
+        </RadzenStack>
+
+        <RadzenSplitter Style="height:calc(100vh - 190px);">
+            <RadzenSplitterPane Size="70%">
+                <RadzenDataGrid TItem="LogEventDto"
+                                Data="@filteredLogs"
+                                Count="@filteredLogs.Count"
+                                AllowVirtualization="true"
+                                AllowPaging="false"
+                                AllowSorting="true"
+                                RowRender="@OnRowRender"
+                                RowClick="@(args => OnRowClicked(args.Data))"
+                                Style="overflow-y: auto; height: 100%;">
+                    <Columns>
+                        <RadzenDataGridColumn TItem="LogEventDto" Property="TimestampUtc" Title="Time" Width="180px"
+                                              FormatString="{0:HH:mm:ss.fff}" />
+                        <RadzenDataGridColumn TItem="LogEventDto" Property="Level" Title="Lvl" Width="80px" />
+                        <RadzenDataGridColumn TItem="LogEventDto" Property="Module" Title="Module" Width="120px" />
+                        <RadzenDataGridColumn TItem="LogEventDto" Property="Category" Title="Cat" Width="120px" />
+                        <RadzenDataGridColumn TItem="LogEventDto" Property="Message" Title="Message" />
+                    </Columns>
+                </RadzenDataGrid>
+            </RadzenSplitterPane>
+
+            <RadzenSplitterPane Size="30%">
+                @if (selected is null)
+                {
+                    <p>Select a log to see details.</p>
+                }
+                else
+                {
+                    <RadzenCard>
+                        <h4>@selected.Level @selected.Module</h4>
+                        <p><b>Time:</b> @selected.TimestampUtc.ToLocalTime()</p>
+                        <p><b>Correlation:</b> @selected.CorrelationId</p>
+                        <p><b>Message:</b> @selected.Message</p>
+                        @if (!string.IsNullOrWhiteSpace(selected.Exception))
+                        {
+                            <p><b>Exception:</b> @selected.Exception</p>
+                            <pre style="font-size:11px; max-height:200px; overflow:auto;">
+            @selected.StackTrace
+                                    </pre>
+                        }
+                        <p><b>URL:</b> @selected.Url</p>
+                        <p><b>UA:</b> @selected.UserAgent</p>
+                        <p><b>User:</b> @selected.User</p>
+                    </RadzenCard>
+                }
+            </RadzenSplitterPane>
+        </RadzenSplitter>
+    </RadzenStack>
+}
+
+@code {
+    private bool isReady = false;
+    private HubConnection? hubConnection;
+    private List<LogEventDto> allLogs = new();
+    private List<LogEventDto> filteredLogs = new();
+    private HttpClient Http;
+    LogEventDto? selected;
+
+    string? filterLevel;
+    string? filterModule;
+    string? filterSearch;
+
+    string[] levelOptions = new[] { null, "Debug", "Info", "Warn", "Error", "Critical" };
+
+    // live tail batching
+    private readonly List<LogEventDto> _pending = new();
+    private bool _batchScheduled;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+
+        try
+        {
+            Http = factory.CreateClient("server-api");
+            if (Http.BaseAddress is null)
+                Http.BaseAddress = new Uri(Nav.BaseUri);
+
+            await GetLogFromMemory();
+            var dbData = await GetLogFromDb();
+            var fileData = await GetLogFromFile();
+            var serilog = await GetLogFromSerilog();
+
+            allLogs.AddRange(dbData);
+            allLogs.AddRange(fileData);
+            allLogs.AddRange(serilog);
+
+            ApplyFilter();
+            //filteredLogs = allLogs;
+
+            // 🔹 Build SignalR Hub connection
+            hubConnection = new HubConnectionBuilder()
+                .WithUrl(Nav.ToAbsoluteUri("/loghub"))
+                .WithAutomaticReconnect()
+                .Build();
+
+            hubConnection.On<LogEventDto>("LogReceived", evt =>
+            {
+                lock (_pending)
+                {
+                    _pending.Add(evt);
+                    if (!_batchScheduled)
+                    {
+                        _batchScheduled = true;
+                        _ = Task.Run(BatchApplyAsync);
+                    }
+                }
+                //allLogs.Insert(0, evt);
+                // if (allLogs.Count > 2000) allLogs.RemoveAt(allLogs.Count - 1);
+                // ApplyFilter();
+                //filteredLogs = allLogs;
+                //InvokeAsync(StateHasChanged);
+            });
+
+            await hubConnection.StartAsync();
+
+            isReady = true;
+            StateHasChanged();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Logs] initialization failed: {ex}");
+        }
+    }
+
+    private async Task GetLogFromMemory()
+    {
+        var response = await Http.GetAsync("api/loginmemory");
+        if (response.IsSuccessStatusCode)
+        {
+            if (response.StatusCode == System.Net.HttpStatusCode.NoContent)
+            {
+                allLogs = new List<LogEventDto>();
+            }
+            else
+            {
+                var content = await response.Content.ReadAsStringAsync();
+                if (!string.IsNullOrEmpty(content))
+                {
+                    allLogs = System.Text.Json.JsonSerializer.Deserialize<List<LogEventDto>>(content, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                }
+                else
+                {
+                    allLogs = new List<LogEventDto>();
+                }
+            }
+        }
+        else
+            allLogs = new();
+    }
+
+    private async Task<List<LogEventDto>> GetLogFromDb()
+    {
+        List<LogEventDto> dbData = new List<LogEventDto>();
+        var response = await Http.GetAsync("api/logstore");
+        if (response.IsSuccessStatusCode)
+        {
+            if (response.StatusCode != System.Net.HttpStatusCode.NoContent)
+            {
+                var content = await response.Content.ReadAsStringAsync();
+                if (!string.IsNullOrEmpty(content))
+                {
+                    dbData = System.Text.Json.JsonSerializer.Deserialize<List<LogEventDto>>(content, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                }
+            }
+        }
+
+        return dbData;
+    }
+
+    private async Task<List<LogEventDto>> GetLogFromFile()
+    {
+        List<LogEventDto> fileData = new List<LogEventDto>();
+        var response = await Http.GetAsync("api/logfile");
+        if (response.IsSuccessStatusCode)
+        {
+            if (response.StatusCode != System.Net.HttpStatusCode.NoContent)
+            {
+                var content = await response.Content.ReadAsStringAsync();
+                if (!string.IsNullOrEmpty(content))
+                {
+                    fileData = System.Text.Json.JsonSerializer.Deserialize<List<LogEventDto>>(content, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                }
+            }
+        }
+
+        return fileData;
+    }
+
+    private async Task<List<LogEventDto>> GetLogFromSerilog()
+    {
+        List<LogEventDto> fileData = new List<LogEventDto>();
+        var response = await Http.GetAsync($"api/serilog/since?since={DateTime.UtcNow.AddHours(-5):o}");
+        if (response.IsSuccessStatusCode)
+        {
+            if (response.StatusCode != System.Net.HttpStatusCode.NoContent)
+            {
+                var content = await response.Content.ReadAsStringAsync();
+                if (!string.IsNullOrEmpty(content))
+                {
+                    fileData = System.Text.Json.JsonSerializer.Deserialize<List<LogEventDto>>(content, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                }
+            }
+        }
+
+        return fileData;
+    }
+
+    private async Task BatchApplyAsync()
+    {
+        // küçük bir gecikme ile batch işleyelim
+        await Task.Delay(100);
+
+        List<LogEventDto> batch;
+        lock (_pending)
+        {
+            batch = _pending.ToList();
+            _pending.Clear();
+            _batchScheduled = false;
+        }
+
+        if (batch.Count == 0) return;
+
+        // en yeni üstte olacak şekilde
+        allLogs.InsertRange(0, batch);
+        // if (allLogs.Count > 2000) allLogs.RemoveAt(allLogs.Count - 1);
+        ApplyFilter();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private void ApplyFilter()
+    {
+        IEnumerable<LogEventDto> q = allLogs;
+
+        if (!string.IsNullOrWhiteSpace(filterLevel))
+            q = q.Where(l => l.Level == filterLevel);
+
+        if (!string.IsNullOrWhiteSpace(filterModule))
+            q = q.Where(l => (l.Module ?? "").Contains(filterModule, StringComparison.OrdinalIgnoreCase));
+
+        if (!string.IsNullOrWhiteSpace(filterSearch))
+        {
+            var s = filterSearch;
+            q = q.Where(l =>
+                (l.Message ?? "").Contains(s, StringComparison.OrdinalIgnoreCase) ||
+                (l.Exception ?? "").Contains(s, StringComparison.OrdinalIgnoreCase));
+        }
+
+        filteredLogs = q.ToList().Distinct().ToList();
+    }
+
+    void ClearFilters()
+    {
+        filterLevel = filterModule = filterSearch = null;
+        ApplyFilter();
+    }
+
+    void OnRowClicked(LogEventDto data)
+    {
+        if (data is not null)
+            selected = data;
+    }
+
+    void OnRowRender(RowRenderEventArgs<LogEventDto> args)
+    {
+        var color = GetColor(args.Data.Level);
+        if (color != "transparent")
+            args.Attributes.Add("style", $"background:{color};");
+    }
+
+    private string GetColor(string level) => level switch
+    {
+        "Error" => "rgba(255,0,0,0.12)",
+        "Critical" => "rgba(139,0,0,0.16)",
+        "Warn" => "rgba(255,255,0,0.15)",
+        "Debug" => "rgba(128,128,128,0.12)",
+        _ => "transparent"
+    };
+}
